@@ -39,7 +39,7 @@ struct D3dkmtQueryAdapterInfoMin {
 };
 
 using PFN_D3DKMTQueryAdapterInfo = LONG (WINAPI *)(const D3dkmtQueryAdapterInfoMin*);
-using LogCallback = void (*)(uint16_t deviceId, uint32_t origFamily, uint32_t origRevId);
+using LogCallback = void (*)(uint16_t deviceId, uint32_t origFamily, uint32_t origRevId, uint32_t targetFamily, uint32_t targetRevId);
 
 inline std::atomic<PFN_D3DKMTQueryAdapterInfo>& realD3dkmtQuery() {
     static std::atomic<PFN_D3DKMTQueryAdapterInfo> fn{nullptr};
@@ -61,14 +61,55 @@ inline std::atomic<bool>& remappedAnyFlag() {
     return fl;
 }
 
-inline bool needsNavi2Compat(uint32_t family, uint32_t eRevId, uint16_t deviceId) {
-    // Never touch RDNA 4 (Navi 4x) or newer architectures
-    if (family >= 0x98u) return false;
-    if (deviceId >= 0x7550u && deviceId <= 0x759Fu) return false;
+inline bool isKnownRdna2DeviceId(uint16_t deviceId) {
+    // Navi 21/22/23/24 dGPUs (RX 6400..6950 XT)
+    if (deviceId >= 0x73A0u && deviceId <= 0x743Fu) return true;
+    // RDNA 2 APUs: Rembrandt (680M/660M), Van Gogh (Steam Deck), Mendocino, Raphael (Ryzen 7000 iGPU)
+    if (deviceId == 0x1681u || deviceId == 0x164Du || deviceId == 0x163Fu ||
+        deviceId == 0x1435u || deviceId == 0x1506u || deviceId == 0x164Eu) {
+        return true;
+    }
+    return false;
+}
+
+inline bool isKnownRdna3DgpuDeviceId(uint16_t deviceId) {
+    // Navi 31/32/33 dGPUs (RX 7600..7900 XTX)
+    return deviceId >= 0x7440u && deviceId <= 0x74DFu;
+}
+
+inline bool isKnownRdna4DeviceId(uint16_t deviceId) {
+    // Navi 44/48 (RX 9060/9070/9070 XT)
+    return deviceId >= 0x7550u && deviceId <= 0x759Fu;
+}
+
+inline bool resolveCompatTarget(uint32_t family, uint32_t eRevId, uint16_t deviceId,
+                                uint32_t& outFamily, uint32_t& outRevId) {
+    // Never touch genuine RDNA 4 (Navi 4x)
+    if (isKnownRdna4DeviceId(deviceId)) return false;
+
+    // Guard against OptiScaler / driver spoofing family >= 0x98 (RDNA 4 FP8) on RDNA 2 or RDNA 3 hardware.
+    // Unknown future AMD PCI DeviceIds with family >= 0x98 are left untouched.
+    if (family >= 0x98u) {
+        if (isKnownRdna2DeviceId(deviceId)) {
+            outFamily = 0x8Fu;
+            outRevId  = 0x28u;
+            return true;
+        }
+        if (isKnownRdna3DgpuDeviceId(deviceId)) {
+            outFamily = 0x91u;
+            outRevId  = eRevId;
+            return true;
+        }
+        return false;
+    }
 
     if (forceNavi2Flag().load(std::memory_order_relaxed)) {
         // Explicit test/override mode (still never touches RDNA 4 or pre-RDNA 2)
-        if (family >= 0x8Fu) return true;
+        if (family >= 0x8Fu) {
+            outFamily = 0x8Fu;
+            outRevId  = 0x28u;
+            return true;
+        }
     }
 
     // Never touch pre-RDNA 2 (Vega/Polaris/GCN) or Navi 1x/2x dGPUs (0x8F) or Navi 3x dGPUs (0x91)
@@ -85,16 +126,25 @@ inline bool needsNavi2Compat(uint32_t family, uint32_t eRevId, uint16_t deviceId
     //   0x97 = Mendocino
     if (family == 0x90u || family == 0x92u || family == 0x94u ||
         family == 0x95u || family == 0x96u || family == 0x97u) {
+        outFamily = 0x8Fu;
+        outRevId  = 0x28u;
         return true;
     }
 
     // Fallback by known RDNA 2 APU DeviceIds in case a driver reports an unexpected family ID
     if (deviceId == 0x1681u || deviceId == 0x164Du || deviceId == 0x163Fu ||
         deviceId == 0x1435u || deviceId == 0x1506u || deviceId == 0x164Eu) {
+        outFamily = 0x8Fu;
+        outRevId  = 0x28u;
         return true;
     }
 
     return false;
+}
+
+inline bool needsNavi2Compat(uint32_t family, uint32_t eRevId, uint16_t deviceId) {
+    uint32_t targetFam = 0, targetRev = 0;
+    return resolveCompatTarget(family, eRevId, deviceId, targetFam, targetRev) && targetFam == 0x8Fu;
 }
 
 inline LONG WINAPI hkD3DKMTQueryAdapterInfo(const D3dkmtQueryAdapterInfoMin* pData) {
@@ -124,14 +174,13 @@ inline LONG WINAPI hkD3DKMTQueryAdapterInfo(const D3dkmtQueryAdapterInfoMin* pDa
             memcpy(&deviceId, buf + 0x14u + static_cast<size_t>(i) * 2u, sizeof(deviceId));
             memcpy(&family, buf + famOff, sizeof(family));
             memcpy(&eRevId, buf + revOff, sizeof(eRevId));
-            if (vendorId == 0x1002u && needsNavi2Compat(family, eRevId, deviceId)) {
-                const uint32_t navi2Fam = 0x8Fu;
-                const uint32_t navi2Rev = 0x28u;
-                memcpy(buf + famOff, &navi2Fam, sizeof(navi2Fam));
-                memcpy(buf + revOff, &navi2Rev, sizeof(navi2Rev));
+            uint32_t targetFam = 0, targetRev = 0;
+            if (vendorId == 0x1002u && resolveCompatTarget(family, eRevId, deviceId, targetFam, targetRev)) {
+                memcpy(buf + famOff, &targetFam, sizeof(targetFam));
+                memcpy(buf + revOff, &targetRev, sizeof(targetRev));
                 if (!remappedAnyFlag().exchange(true, std::memory_order_acq_rel)) {
                     if (auto cb = logCallback().load(std::memory_order_acquire)) {
-                        cb(deviceId, family, eRevId);
+                        cb(deviceId, family, eRevId, targetFam, targetRev);
                     }
                 }
             }
@@ -141,14 +190,13 @@ inline LONG WINAPI hkD3DKMTQueryAdapterInfo(const D3dkmtQueryAdapterInfoMin* pDa
         uint32_t family = 0, eRevId = 0;
         memcpy(&family, buf + 0x30u, sizeof(family));
         memcpy(&eRevId, buf + 0x34u, sizeof(eRevId));
-        if (needsNavi2Compat(family, eRevId, 0u)) {
-            const uint32_t navi2Fam = 0x8Fu;
-            const uint32_t navi2Rev = 0x28u;
-            memcpy(buf + 0x30u, &navi2Fam, sizeof(navi2Fam));
-            memcpy(buf + 0x34u, &navi2Rev, sizeof(navi2Rev));
+        uint32_t targetFam = 0, targetRev = 0;
+        if (resolveCompatTarget(family, eRevId, 0u, targetFam, targetRev)) {
+            memcpy(buf + 0x30u, &targetFam, sizeof(targetFam));
+            memcpy(buf + 0x34u, &targetRev, sizeof(targetRev));
             if (!remappedAnyFlag().exchange(true, std::memory_order_acq_rel)) {
                 if (auto cb = logCallback().load(std::memory_order_acquire)) {
-                    cb(0u, family, eRevId);
+                    cb(0u, family, eRevId, targetFam, targetRev);
                 }
             }
         }

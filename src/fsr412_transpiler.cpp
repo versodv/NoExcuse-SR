@@ -340,7 +340,7 @@ static std::string findDxc(const fs::path& exeDir, const std::string& cliDxc) {
 
 static bool isRdna2DeviceId(UINT id) {
     // Navi 21 (RX 6800/6900/6950), Navi 22 (RX 6700/6750), Navi 23 (RX 6600/6650), Navi 24 (RX 6400/6500)
-    if (id >= 0x73A0u && id <= 0x73FFu) return true;
+    if (id >= 0x73A0u && id <= 0x743Fu) return true;
     // RDNA 2 iGPUs: Rembrandt (680M/660M), Raphael (Ryzen 7000 iGPU), Van Gogh (Steam Deck), Mendocino, Dragon Range
     if (id == 0x164Du || id == 0x1681u || id == 0x163Fu || id == 0x1435u || id == 0x1506u || id == 0x164Eu) return true;
     return false;
@@ -394,9 +394,14 @@ int main(int argc, char** argv) {
         fprintf(stderr, "ERROR: Failed to load %s (err=%lu)\n", dllPath.c_str(), GetLastError());
         return 1;
     }
-    noexcuse_apu::installCoreApuCompat(hm, [](uint16_t devId, uint32_t origFam, uint32_t origRev) {
-        printf("  [APU-COMPAT] Remapped AMD APU (DeviceId=0x%04X, family=0x%X, rev=0x%X) -> Navi 2x (0x8F/0x28) for full 14-pass FSR 4.1.2 INT8\n",
-            (unsigned)devId, (unsigned)origFam, (unsigned)origRev);
+    noexcuse_apu::installCoreApuCompat(hm, [](uint16_t devId, uint32_t origFam, uint32_t origRev, uint32_t targetFam, uint32_t targetRev) {
+        if (origFam >= 0x98u) {
+            printf("  [SPOOF-GUARD] Blocked spoofed family=0x%X (DeviceId=0x%04X, rev=0x%X) -> restored 0x%X/0x%X\n",
+                (unsigned)origFam, (unsigned)devId, (unsigned)origRev, (unsigned)targetFam, (unsigned)targetRev);
+        } else {
+            printf("  [APU-COMPAT] Remapped AMD APU (DeviceId=0x%04X, family=0x%X, rev=0x%X) -> Navi 2x (0x%X/0x%X) for full 14-pass FSR 4.1.2 INT8\n",
+                (unsigned)devId, (unsigned)origFam, (unsigned)origRev, (unsigned)targetFam, (unsigned)targetRev);
+        }
     }, forceRdna2);
     auto pCreate   = reinterpret_cast<PFN_ffxCreateContext>(GetProcAddress(hm, "ffxCreateContext"));
     auto pDestroy  = reinterpret_cast<PFN_ffxDestroyContext>(GetProcAddress(hm, "ffxDestroyContext"));
@@ -412,22 +417,31 @@ int main(int argc, char** argv) {
         return 1;
     }
     IDXGIAdapter1* adp = nullptr;
-    UINT adapterDeviceId = 0;
-    for (UINT i = 0; fac->EnumAdapters1(i, &adp) != DXGI_ERROR_NOT_FOUND; ++i) {
+    DXGI_ADAPTER_DESC1 bestDesc{};
+    IDXGIAdapter1* curAdp = nullptr;
+    for (UINT i = 0; fac->EnumAdapters1(i, &curAdp) != DXGI_ERROR_NOT_FOUND; ++i) {
         DXGI_ADAPTER_DESC1 ad{};
-        adp->GetDesc1(&ad);
-        if (ad.VendorId == 0x1002) {
-            adapterDeviceId = ad.DeviceId;
-            printf("  AMD Adapter  : %ls (DeviceId=0x%04X)\n", ad.Description, adapterDeviceId);
-            break;
+        curAdp->GetDesc1(&ad);
+        if ((ad.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) == 0 && ad.VendorId == 0x1002u) {
+            if (!adp || ad.DedicatedVideoMemory > bestDesc.DedicatedVideoMemory) {
+                if (adp) adp->Release();
+                adp = curAdp;
+                bestDesc = ad;
+                curAdp = nullptr;
+            }
         }
-        adp->Release();
-        adp = nullptr;
+        if (curAdp) {
+            curAdp->Release();
+            curAdp = nullptr;
+        }
     }
     if (!adp) {
         fprintf(stderr, "ERROR: No AMD GPU adapter found.\n");
         return 1;
     }
+    UINT adapterDeviceId = bestDesc.DeviceId;
+    unsigned long long vramMB = static_cast<unsigned long long>(bestDesc.DedicatedVideoMemory / (1024ULL * 1024ULL));
+    printf("  AMD Adapter  : %ls (DeviceId=0x%04X, VRAM=%llu MB)\n", bestDesc.Description, adapterDeviceId, vramMB);
     if (adapterDeviceId >= 0x7550u && adapterDeviceId <= 0x759Fu) {
         printf("\n[RDNA 4 NATIVE] AMD RDNA 4 GPU detected (DeviceId=0x%04X).\n", adapterDeviceId);
         printf("  RDNA 4 runs native hardware FP8 WMMA directly from official fsr412_core.dll!\n");

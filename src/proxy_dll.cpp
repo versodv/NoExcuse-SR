@@ -29,6 +29,8 @@
 #include "ffx_api_dx12.h"
 #include "ffx_upscale.h"
 
+static constexpr const char* kNoExcuseSrVersion = "v2.2.7";
+
 typedef ffxReturnCode_t (*PFN_ffxConfigure)(ffxContext*, const ffxConfigureDescHeader*);
 typedef ffxReturnCode_t (*PFN_ffxCreateContext)(ffxContext*, ffxCreateContextDescHeader*, const ffxAllocationCallbacks*);
 typedef ffxReturnCode_t (*PFN_ffxDestroyContext)(ffxContext*, const ffxAllocationCallbacks*);
@@ -729,12 +731,19 @@ static bool ensureInit() {
     }
 
     // Locate Official AMD FSR 4.1.2.4555 Core DLL (~55 MB):
-    //   1) Local *_orig.dll / .dll.old ONLY if >= 40 MB AND validated non-wrapper (prevents double-wrapping!)
-    //   2) Global shared %LOCALAPPDATA%\FSR412_RDNA3_Opt\fsr412_core.dll (zero per-game duplication!)
-    //   3) Embedded RCDATA(102) for personal standalone single-DLL builds
+    //   1) Global shared %LOCALAPPDATA%\FSR412_RDNA3_Opt\fsr412_core.dll (validated 4.1.2.4555 matching fsr412_rdna3_opt.bin)
+    //   2) Embedded RCDATA(102) for personal standalone single-DLL builds
+    //   3) Local *_orig.dll / .dll.old >= 40 MB (validated non-wrapper) for portable/manual installs
     //   4) Any validated local *_orig.dll / .dll.old fallback (>= 15 MB) so older DLLs never fail to boot
     std::wstring coreSource;
-    if (!g_monolithicMode) {
+    g_hOrig = loadGlobalFsr412Core(coreSource);
+    if (g_hOrig) g_standaloneMode = true;
+
+    if (!g_hOrig) {
+        g_hOrig = loadEmbeddedOrigDll();
+        if (g_hOrig) { g_standaloneMode = true; coreSource = L"embedded RCDATA(102)"; }
+    }
+    if (!g_hOrig && !g_monolithicMode) {
         const wchar_t* localCands[2] = { L"amd_fidelityfx_upscaler_dx12_orig.dll", L"amd_fidelityfx_upscaler_dx12.dll.old" };
         for (const wchar_t* lc : localCands) {
             std::wstring lp = dir + lc;
@@ -743,14 +752,6 @@ static bool ensureInit() {
                 if (g_hOrig) { g_standaloneMode = false; coreSource = lp; break; }
             }
         }
-    }
-    if (!g_hOrig) {
-        g_hOrig = loadGlobalFsr412Core(coreSource);
-        if (g_hOrig) g_standaloneMode = true;
-    }
-    if (!g_hOrig) {
-        g_hOrig = loadEmbeddedOrigDll();
-        if (g_hOrig) { g_standaloneMode = true; coreSource = L"embedded RCDATA(102)"; }
     }
     if (!g_hOrig && !g_monolithicMode) {
         const wchar_t* localCands[2] = { L"amd_fidelityfx_upscaler_dx12_orig.dll", L"amd_fidelityfx_upscaler_dx12.dll.old" };
@@ -773,9 +774,14 @@ static bool ensureInit() {
         return false;
     }
 
-    noexcuse_apu::installCoreApuCompat(g_hOrig, [](uint16_t devId, uint32_t origFam, uint32_t origRev) {
-        logMsg("[FSR4-OPT] [APU-COMPAT] Remapped AMD APU (DeviceId=0x%04X, family=0x%X, rev=0x%X) -> Navi 2x (0x8F/0x28) for full 14-pass FSR 4.1.2 INT8\n",
-            (unsigned)devId, (unsigned)origFam, (unsigned)origRev);
+    noexcuse_apu::installCoreApuCompat(g_hOrig, [](uint16_t devId, uint32_t origFam, uint32_t origRev, uint32_t targetFam, uint32_t targetRev) {
+        if (origFam >= 0x98u) {
+            logMsg("[FSR4-OPT] [SPOOF-GUARD] Blocked spoofed family=0x%X (DeviceId=0x%04X, rev=0x%X) -> restored 0x%X/0x%X\n",
+                (unsigned)origFam, (unsigned)devId, (unsigned)origRev, (unsigned)targetFam, (unsigned)targetRev);
+        } else {
+            logMsg("[FSR4-OPT] [APU-COMPAT] Remapped AMD APU (DeviceId=0x%04X, family=0x%X, rev=0x%X) -> Navi 2x (0x%X/0x%X) for full 14-pass FSR 4.1.2 INT8\n",
+                (unsigned)devId, (unsigned)origFam, (unsigned)origRev, (unsigned)targetFam, (unsigned)targetRev);
+        }
     });
 
     g_origConfigure      = reinterpret_cast<PFN_ffxConfigure>(GetProcAddress(g_hOrig, "ffxConfigure"));
@@ -836,7 +842,8 @@ static bool ensureInit() {
         else snprintf(shBuf, sizeof(shBuf), "%d%%", sh);
         int actMode = g_srMode.load(std::memory_order_relaxed);
         const char* actName = (actMode == 2 && g_hasLite) ? "FSR4- Lite (QTR-12P)" : (actMode >= 1 ? "FSR4- (HW-12P)" : "FSR4+ (Exact Hybrid)");
-        logMsg("[FSR4-OPT] NoExcuse-SR v2.2.5 initialized (layout=%s, core=%s, activeMode=%s, RCAS=%s).\n",
+        logMsg("[FSR4-OPT] NoExcuse-SR %s initialized (layout=%s, core=%s, activeMode=%s, RCAS=%s).\n",
+            kNoExcuseSrVersion,
             g_monolithicMode ? "MONOLITHIC(amd_fidelityfx_dx12.dll)" : "MODULAR(upscaler)",
             wideToUtf8(coreSource).c_str(), actName, shBuf);
     }
@@ -1578,39 +1585,56 @@ ffxReturnCode_t ffxCreateContext(ffxContext* context, ffxCreateContextDescHeader
     bool isDrs = false;
     bool isHdr = false;
     bool hasOverrideVer = false;
-    ffxCreateContextDescUpscale upCopy{};
-    ffxCreateBackendDX12Desc    bkCopy{};
-    bool hasUp = false, hasBk = false, hasUnknownNode = false;
     for (ffxApiHeader* h = desc; h != nullptr; h = h->pNext) {
         if (h->type == FFX_API_CREATE_CONTEXT_DESC_TYPE_BACKEND_DX12) {
-            bkCopy = *reinterpret_cast<ffxCreateBackendDX12Desc*>(h);
-            dev = bkCopy.device;
-            hasBk = true;
+            dev = reinterpret_cast<ffxCreateBackendDX12Desc*>(h)->device;
         } else if (h->type == FFX_API_CREATE_CONTEXT_DESC_TYPE_UPSCALE) {
-            upCopy = *reinterpret_cast<ffxCreateContextDescUpscale*>(h);
-            maxRw = upCopy.maxRenderSize.width;  maxRh = upCopy.maxRenderSize.height;
-            maxUw = upCopy.maxUpscaleSize.width; maxUh = upCopy.maxUpscaleSize.height;
-            isDrs = (upCopy.flags & FFX_UPSCALE_ENABLE_DYNAMIC_RESOLUTION) != 0;
-            isHdr = (upCopy.flags & FFX_UPSCALE_ENABLE_HIGH_DYNAMIC_RANGE) != 0 &&
-                    (upCopy.flags & FFX_UPSCALE_ENABLE_NON_LINEAR_COLORSPACE) == 0;
-            hasUp = true;
+            const auto* up = reinterpret_cast<const ffxCreateContextDescUpscale*>(h);
+            maxRw = up->maxRenderSize.width;  maxRh = up->maxRenderSize.height;
+            maxUw = up->maxUpscaleSize.width; maxUh = up->maxUpscaleSize.height;
+            isDrs = (up->flags & FFX_UPSCALE_ENABLE_DYNAMIC_RESOLUTION) != 0;
+            isHdr = (up->flags & FFX_UPSCALE_ENABLE_HIGH_DYNAMIC_RANGE) != 0 &&
+                    (up->flags & FFX_UPSCALE_ENABLE_NON_LINEAR_COLORSPACE) == 0;
         } else if (h->type == FFX_API_DESC_TYPE_OVERRIDE_VERSION) {
             hasOverrideVer = true;
-        } else {
-            hasUnknownNode = true;
         }
     }
-    // Strip legacy FSR 3.1.x OVERRIDE_VERSION nodes so fsr412_core.dll automatically upgrades monolithic/older games to FSR 4.1.2!
+    // Strip legacy FSR 3.1.x OVERRIDE_VERSION nodes even when unknown extension nodes exist in the chain,
+    // temporarily unlinking them for the call and restoring the caller's original pNext pointers afterwards.
+    struct UnlinkedOverrideNode {
+        ffxApiHeader* prev;
+        ffxApiHeader* origNext;
+    };
+    std::vector<UnlinkedOverrideNode> unlinkedOverrides;
     ffxCreateContextDescHeader* effectiveDesc = desc;
-    if (hasOverrideVer) {
-        if (desc && desc->type == FFX_API_DESC_TYPE_OVERRIDE_VERSION && desc->pNext) {
-            effectiveDesc = desc->pNext;
-        } else if (hasUp && hasBk && !hasUnknownNode) {
-            upCopy.header.pNext = &bkCopy.header;
-            bkCopy.header.pNext = nullptr;
-            effectiveDesc = &upCopy.header;
+    if (hasOverrideVer && desc) {
+        while (effectiveDesc && effectiveDesc->type == FFX_API_DESC_TYPE_OVERRIDE_VERSION) {
+            effectiveDesc = effectiveDesc->pNext;
+        }
+        if (!effectiveDesc) {
+            effectiveDesc = desc;
+        } else {
+            ffxApiHeader* prev = effectiveDesc;
+            ffxApiHeader* cur  = effectiveDesc->pNext;
+            while (cur) {
+                if (cur->type == FFX_API_DESC_TYPE_OVERRIDE_VERSION) {
+                    unlinkedOverrides.push_back({ prev, cur });
+                    prev->pNext = cur->pNext;
+                    cur = cur->pNext;
+                } else {
+                    prev = cur;
+                    cur = cur->pNext;
+                }
+            }
         }
     }
+    const bool strippedOverride = (effectiveDesc != desc) || !unlinkedOverrides.empty();
+    auto restoreOverrideNodes = [&]() {
+        for (auto it = unlinkedOverrides.rbegin(); it != unlinkedOverrides.rend(); ++it) {
+            it->prev->pNext = it->origNext;
+        }
+        unlinkedOverrides.clear();
+    };
     bool isRdna4 = false;
     if (dev) {
         isRdna4 = detectRdna4Device(dev);
@@ -1635,7 +1659,8 @@ ffxReturnCode_t ffxCreateContext(ffxContext* context, ffxCreateContextDescHeader
     t_useModelA = isUltraPerfRatio(maxRw, maxRh, maxUw, maxUh);
     t_newTurbo = {};
     ffxReturnCode_t rc = g_origCreateContext(context, effectiveDesc, memCb);
-    if (rc != 0 && effectiveDesc != desc) {
+    restoreOverrideNodes();
+    if (rc != 0 && strippedOverride) {
         rc = g_origCreateContext(context, desc, memCb);
     }
     int patched = t_patchedCount;
@@ -2255,7 +2280,9 @@ bool OptiPluginInit(const OptiPluginApi* api, OptiPlugin* plugin) {
 
     bool ok = api->RegisterTab(plugin, "NoExcuse-SR", "FSR4+ / FSR4- / FSR4- Lite & Pre-HUD RCAS", &optiSrDrawTab, nullptr);
     if (ok && OPTI_API_HAS(api, Log)) {
-        api->Log(plugin, OptiLog_Info, "NoExcuse-SR v2.2.5 OptiScaler plugin tab registered.");
+        char regMsg[96];
+        snprintf(regMsg, sizeof(regMsg), "NoExcuse-SR %s OptiScaler plugin tab registered.", kNoExcuseSrVersion);
+        api->Log(plugin, OptiLog_Info, regMsg);
     }
     return ok;
 }
