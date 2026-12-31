@@ -8,6 +8,8 @@ on:
 
 permissions:
   contents: write
+  id-token: write
+  attestations: write
 
 jobs:
   build-and-release:
@@ -107,6 +109,14 @@ jobs:
             $resp = & curl.exe -sS -X POST "https://www.virustotal.com/api/v3/files" -H "x-apikey: $env:VT_API_KEY" -F "file=@$f"
             Write-Host $resp
           }
+
+      - name: Generate GitHub Artifact Attestations (Build Provenance)
+        if: github.ref_type == 'tag'
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: |
+            dist/noexcuse-sr-*-release.zip
+            dist/amd_fidelityfx_upscaler_dx12.dll
 
       - name: Publish GitHub Release
         if: github.ref_type == 'tag'
