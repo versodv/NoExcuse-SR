@@ -97,7 +97,9 @@ uint PackHalf2(half a, half b)
     return uint(asuint16(a)) | (uint(asuint16(b)) << 16u);
 }
 
+#ifndef NO_EXPLICIT_WAVESIZE
 [WaveSize(64)]
+#endif
 [numthreads(16, 16, 1)]
 void fsr4_model_v07_fp8_no_scale_prepass(uint3 gid : SV_GroupID, uint3 ltid : SV_GroupThreadID, uint gtid : SV_GroupIndex)
 {

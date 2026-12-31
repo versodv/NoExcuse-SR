@@ -15,6 +15,7 @@ static constexpr uint32_t FLAG_TURBO_SKIP_ODD    = 1u << 4;
 static constexpr uint32_t FLAG_TURBO_HALF_X      = 1u << 5;
 static constexpr uint32_t FLAG_TURBO_HALF_Y      = 1u << 6;
 static constexpr uint32_t FLAG_LITE_VARIANT      = 1u << 7;
+static constexpr uint32_t FLAG_WAVE_AUTO         = 1u << 8;
 
 #pragma pack(push, 1)
 struct CacheFileHeader {

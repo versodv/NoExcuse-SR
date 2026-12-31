@@ -64,6 +64,28 @@ static ID3D12RootSignature* g_emptyRootSig = nullptr;
 static size_t g_dummyPsoCount = 0;
 static bool g_win10SmLogged = false;
 static bool g_simWin10 = false;
+static bool g_forceWave64Feature = false;
+
+static bool stripWaveSizeAttr(const std::string& hlslPath) {
+    std::ifstream in(hlslPath, std::ios::binary);
+    if (!in) return false;
+    std::string s((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    in.close();
+    bool changed = false;
+    for (const char* tok : { "[WaveSize(64)]\r\n", "[WaveSize(64)]\n", "[WaveSize(32)]\r\n", "[WaveSize(32)]\n" }) {
+        size_t pos = 0;
+        const size_t tlen = strlen(tok);
+        while ((pos = s.find(tok, pos)) != std::string::npos) {
+            s.erase(pos, tlen);
+            changed = true;
+        }
+    }
+    if (!changed) return true;
+    std::ofstream out(hlslPath, std::ios::binary | std::ios::trunc);
+    if (!out) return false;
+    out.write(s.data(), s.size());
+    return (bool)out;
+}
 
 static bool runProcess(const std::string& exe, const std::string& args, const std::string& stdoutFile = "");
 static bool readFileBytes(const std::string& path, std::vector<uint8_t>& out);
@@ -131,6 +153,14 @@ static HRESULT STDMETHODCALLTYPE hkCheckFeatureSupport(
             }
             sm->HighestShaderModel = kSm66;
             return S_OK;
+        }
+    }
+    if (g_forceWave64Feature && SUCCEEDED(hr) &&
+        feature == D3D12_FEATURE_D3D12_OPTIONS1 && pFeatureSupportData &&
+        featureSupportDataSize >= sizeof(D3D12_FEATURE_DATA_D3D12_OPTIONS1)) {
+        auto* o1 = reinterpret_cast<D3D12_FEATURE_DATA_D3D12_OPTIONS1*>(pFeatureSupportData);
+        if (o1->WaveLaneCountMax < 64u) {
+            o1->WaveLaneCountMax = 64u;
         }
     }
     return hr;
@@ -350,7 +380,7 @@ int main(int argc, char** argv) {
     setvbuf(stdout, nullptr, _IONBF, 0);
     if (argc < 2) {
         printf("NoExcuse-SR: RDNA 4 FP8-Derived RDNA 2 & RDNA 3 Transpiler (Dual-Bucket: <=1080p & 1440p-4K)\n");
-        printf("Usage: %s <official_amd_fidelityfx_upscaler_dx12.dll> [out.bin] [--dxc <dxc.exe>] [--shaders <dir>] [--rdna2] [--turbo]\n", argv[0]);
+        printf("Usage: %s <official_amd_fidelityfx_upscaler_dx12.dll> [out.bin] [--dxc <dxc.exe>] [--shaders <dir>] [--rdna2] [--intel|--wave-auto] [--turbo]\n", argv[0]);
         return 1;
     }
 
@@ -363,6 +393,7 @@ int main(int argc, char** argv) {
     std::string cliDxc;
     fs::path shadersDir = exeDir / "shaders";
     bool forceRdna2 = false;
+    bool forceWaveAuto = false;
     bool turboMode = false;
 
     for (int i = 2; i < argc; ++i) {
@@ -372,6 +403,8 @@ int main(int argc, char** argv) {
             shadersDir = argv[++i];
         } else if (strcmp(argv[i], "--rdna2") == 0) {
             forceRdna2 = true;
+        } else if (strcmp(argv[i], "--intel") == 0 || strcmp(argv[i], "--wave-auto") == 0) {
+            forceWaveAuto = true;
         } else if (strcmp(argv[i], "--turbo") == 0) {
             turboMode = true;
         } else if (strcmp(argv[i], "--sim-win10") == 0) {
@@ -395,7 +428,10 @@ int main(int argc, char** argv) {
         return 1;
     }
     noexcuse_apu::installCoreApuCompat(hm, [](uint16_t devId, uint32_t origFam, uint32_t origRev, uint32_t targetFam, uint32_t targetRev) {
-        if (origFam >= 0x98u) {
+        if (devId == 0x8086u) {
+            printf("  [INTEL-COMPAT] Intel Arc -> synthesized Navi 21 (0x%X/0x%X) for fsr412_core.dll 14-pass INT8 capture\n",
+                (unsigned)targetFam, (unsigned)targetRev);
+        } else if (origFam >= 0x98u) {
             printf("  [SPOOF-GUARD] Blocked spoofed family=0x%X (DeviceId=0x%04X, rev=0x%X) -> restored 0x%X/0x%X\n",
                 (unsigned)origFam, (unsigned)devId, (unsigned)origRev, (unsigned)targetFam, (unsigned)targetRev);
         } else {
@@ -422,7 +458,8 @@ int main(int argc, char** argv) {
     for (UINT i = 0; fac->EnumAdapters1(i, &curAdp) != DXGI_ERROR_NOT_FOUND; ++i) {
         DXGI_ADAPTER_DESC1 ad{};
         curAdp->GetDesc1(&ad);
-        if ((ad.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) == 0 && ad.VendorId == 0x1002u) {
+        const bool supportedVendor = (ad.VendorId == 0x1002u || ad.VendorId == 0x8086u);
+        if ((ad.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) == 0 && supportedVendor) {
             if (!adp || ad.DedicatedVideoMemory > bestDesc.DedicatedVideoMemory) {
                 if (adp) adp->Release();
                 adp = curAdp;
@@ -436,13 +473,16 @@ int main(int argc, char** argv) {
         }
     }
     if (!adp) {
-        fprintf(stderr, "ERROR: No AMD GPU adapter found.\n");
+        fprintf(stderr, "ERROR: No supported AMD or Intel Arc GPU adapter found.\n");
         return 1;
     }
+    UINT adapterVendorId = bestDesc.VendorId;
     UINT adapterDeviceId = bestDesc.DeviceId;
+    const bool isIntelAdapter = (adapterVendorId == 0x8086u);
     unsigned long long vramMB = static_cast<unsigned long long>(bestDesc.DedicatedVideoMemory / (1024ULL * 1024ULL));
-    printf("  AMD Adapter  : %ls (DeviceId=0x%04X, VRAM=%llu MB)\n", bestDesc.Description, adapterDeviceId, vramMB);
-    if (adapterDeviceId >= 0x7550u && adapterDeviceId <= 0x759Fu) {
+    printf("  GPU Adapter  : %ls (Vendor=0x%04X, DeviceId=0x%04X, VRAM=%llu MB)\n",
+        bestDesc.Description, adapterVendorId, adapterDeviceId, vramMB);
+    if (adapterVendorId == 0x1002u && adapterDeviceId >= 0x7550u && adapterDeviceId <= 0x759Fu) {
         printf("\n[RDNA 4 NATIVE] AMD RDNA 4 GPU detected (DeviceId=0x%04X).\n", adapterDeviceId);
         printf("  RDNA 4 runs native hardware FP8 WMMA directly from official fsr412_core.dll!\n");
         printf("  Skipping RDNA 2/3 INT8 shader cache generation (not needed and incompatible with RDNA 4 FP8 dispatch layout).\n");
@@ -451,12 +491,45 @@ int main(int argc, char** argv) {
         FreeLibrary(hm);
         return 0;
     }
-    bool useRdna2 = forceRdna2 || isRdna2DeviceId(adapterDeviceId);
+    bool useRdna2 = forceRdna2 || (adapterVendorId == 0x1002u && isRdna2DeviceId(adapterDeviceId));
 
     ID3D12Device* dev = nullptr;
     if (FAILED(D3D12CreateDevice(adp, D3D_FEATURE_LEVEL_12_0, IID_PPV_ARGS(&dev)))) {
         fprintf(stderr, "ERROR: D3D12CreateDevice failed\n");
         return 1;
+    }
+
+    // Query D3D12 shader capabilities (WaveLaneCountMax, SM 6.6, Native16BitShaderOps)
+    D3D12_FEATURE_DATA_SHADER_MODEL smData{ static_cast<D3D_SHADER_MODEL>(0x66) };
+    bool hasSm66 = SUCCEEDED(dev->CheckFeatureSupport(D3D12_FEATURE_SHADER_MODEL, &smData, sizeof(smData))) &&
+                   smData.HighestShaderModel >= static_cast<D3D_SHADER_MODEL>(0x66);
+    D3D12_FEATURE_DATA_D3D12_OPTIONS1 opt1{};
+    bool hasOpt1 = SUCCEEDED(dev->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS1, &opt1, sizeof(opt1)));
+    D3D12_FEATURE_DATA_D3D12_OPTIONS4 opt4{};
+    bool hasOpt4 = SUCCEEDED(dev->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS4, &opt4, sizeof(opt4)));
+
+    if (isIntelAdapter) {
+        if (!hasSm66 || !hasOpt1 || !opt1.WaveOps || !hasOpt4 || !opt4.Native16BitShaderOpsSupported) {
+            fprintf(stderr, "ERROR: Intel GPU (0x%04X) does not meet NoExcuse-SR requirements (SM6.6=%d, WaveOps=%d, Native16Bit=%d).\n",
+                adapterDeviceId, (int)hasSm66, (int)(hasOpt1 && opt1.WaveOps), (int)(hasOpt4 && opt4.Native16BitShaderOpsSupported));
+            fprintf(stderr, "       Intel Arc (Alchemist Xe-HPG / Battlemage Xe2 / Core Ultra Arc iGPU) is required.\n");
+            dev->Release();
+            adp->Release();
+            fac->Release();
+            FreeLibrary(hm);
+            return 1;
+        }
+        noexcuse_apu::setIntelCompat(true);
+    }
+
+    bool waveAuto = forceWaveAuto || isIntelAdapter || (hasOpt1 && opt1.WaveLaneCountMax < 64u);
+    if (isIntelAdapter || forceWaveAuto) {
+        g_forceWave64Feature = true;
+    }
+    if (waveAuto) {
+        printf("  Wave Mode    : Auto SIMD16/32 (no explicit [WaveSize], WaveLaneCountMax=%u%s)\n",
+            hasOpt1 ? (unsigned)opt1.WaveLaneCountMax : 0u,
+            forceWaveAuto && !isIntelAdapter ? ", forced via CLI" : "");
     }
 
     void** devVt = *reinterpret_cast<void***>(dev);
@@ -663,8 +736,9 @@ int main(int argc, char** argv) {
         }
     }
     printf("  Target Arch  : %s%s\n",
-        useRdna2 ? "RDNA 2 (v2.2.0 Hybrid FP16+INT8, 0-WMMA, 0-AmdExt, Wave64 dot2add/DP4A + 9KB half3 LDS)"
-                 : "RDNA 3 (v2.2.0 Hybrid FP16+INT8, 0-WMMA, 0-AmdExt, Wave64 dot2add/DP4A + 9KB half3 LDS)",
+        waveAuto ? "Intel Arc / WaveAuto (Hybrid FP16+INT8, 0-WMMA, 0-AmdExt, Auto SIMD16/32 dot2add/DP4A + 9KB half3 LDS)"
+                 : (useRdna2 ? "RDNA 2 (v2.2.0 Hybrid FP16+INT8, 0-WMMA, 0-AmdExt, Wave64 dot2add/DP4A + 9KB half3 LDS)"
+                             : "RDNA 3 (v2.2.0 Hybrid FP16+INT8, 0-WMMA, 0-AmdExt, Wave64 dot2add/DP4A + 9KB half3 LDS)"),
         turboMode ? " + FSR4- (HW-12P+AG) + FSR4- Lite (QTR-12P+AG)" : "");
 
     std::string prepassNeHlslB  = (tmpDir / "prepass_ne_B.hlsl").string();
@@ -705,9 +779,13 @@ int main(int argc, char** argv) {
 
     auto queueCompile = [&](size_t capIdx, uint32_t flags, const std::string& tag,
                             const std::string& csoPath, const std::string& args) {
+        if (waveAuto) flags |= fsr4opt::FLAG_WAVE_AUTO;
         size_t jIdx = dxcJobs.size();
         dxcJobs.push_back({ args, false });
         pending.push_back({ capIdx, flags, tag, csoPath, jIdx });
+    };
+    auto prepWaveHlsl = [&](const std::string& hlslPath) -> bool {
+        return !waveAuto || stripWaveSizeAttr(hlslPath);
     };
 
     printf("\n=== Generating HLSL & Parallel-Compiling %zu NoExcuse-SR Shaders (FSR4+%s) ===\n",
@@ -733,6 +811,7 @@ int main(int argc, char** argv) {
 
         if (cs.name == "fsr4_model_v07_fp8_no_scale_prepass") {
             std::string commonArgs = std::string("-T cs_6_6 -E ") + cs.name + " -enable-16bit-types -O3 ";
+            if (waveAuto) commonArgs += "-DNO_EXPLICIT_WAVESIZE ";
             if (cs.is1080p) commonArgs += "-DBUCKET_1080P ";
             if (cs.createFlags & FFX_UPSCALE_ENABLE_DEPTH_INVERTED) commonArgs += "-DDEPTH_INVERTED ";
             if (cs.createFlags & FFX_UPSCALE_ENABLE_DISPLAY_RESOLUTION_MOTION_VECTORS) commonArgs += "-DDISP_RES_MV ";
@@ -752,38 +831,38 @@ int main(int argc, char** argv) {
             }
             genOk = true;
         } else if (cs.name == "fsr4_model_v07_fp8_no_scale_pass3") {
-            genOk = noexcuse::generatePass3HLSL(neModel.p3_dn, cs.is1080p, genHlsl, false);
+            genOk = noexcuse::generatePass3HLSL(neModel.p3_dn, cs.is1080p, genHlsl, false) && prepWaveHlsl(genHlsl);
             if (genOk) queueCompile(i, flags, fullTag, optCso, "-T cs_6_6 -E " + cs.name + " -O3 \"" + genHlsl + "\" -Fo \"" + optCso + "\"");
             if (genOk && turboMode) {
-                genOk = noexcuse::generatePass3HLSL(neModel.p3_dn_hw, cs.is1080p, hwHlsl, true);
+                genOk = noexcuse::generatePass3HLSL(neModel.p3_dn_hw, cs.is1080p, hwHlsl, true) && prepWaveHlsl(hwHlsl);
                 if (genOk) queueCompile(i, hwSharedFlags, fullTag + ":HW", hwCso, "-T cs_6_6 -E " + cs.name + " -O3 \"" + hwHlsl + "\" -Fo \"" + hwCso + "\"");
             }
         } else if (cs.name == "fsr4_model_v07_fp8_no_scale_pass6") {
-            genOk = noexcuse::generatePass6RDNA2HLSL(neModel.p6_dn, cs.is1080p, genHlsl, false);
+            genOk = noexcuse::generatePass6RDNA2HLSL(neModel.p6_dn, cs.is1080p, genHlsl, false) && prepWaveHlsl(genHlsl);
             if (genOk) queueCompile(i, flags, fullTag, optCso, "-T cs_6_6 -E " + cs.name + " -O3 \"" + genHlsl + "\" -Fo \"" + optCso + "\"");
             if (genOk && turboMode) {
-                genOk = noexcuse::generatePass6RDNA2HLSL(neModel.p6_dn_hw, cs.is1080p, hwHlsl, true);
+                genOk = noexcuse::generatePass6RDNA2HLSL(neModel.p6_dn_hw, cs.is1080p, hwHlsl, true) && prepWaveHlsl(hwHlsl);
                 if (genOk) queueCompile(i, hwSharedFlags, fullTag + ":HW", hwCso, "-T cs_6_6 -E " + cs.name + " -O3 \"" + hwHlsl + "\" -Fo \"" + hwCso + "\"");
             }
         } else if (cs.name == "fsr4_model_v07_fp8_no_scale_pass7") {
-            genOk = noexcuse::generatePass64HLSL(neModel.p7, cs.name.c_str(), false, cs.is1080p, genHlsl, false);
+            genOk = noexcuse::generatePass64HLSL(neModel.p7, cs.name.c_str(), false, cs.is1080p, genHlsl, false) && prepWaveHlsl(genHlsl);
             if (genOk) queueCompile(i, flags, fullTag, optCso, "-T cs_6_6 -E " + cs.name + " -O3 \"" + genHlsl + "\" -Fo \"" + optCso + "\"");
             if (genOk && turboMode) {
-                genOk = noexcuse::generatePass64HLSL(neModel.p7_hw, cs.name.c_str(), false, cs.is1080p, hwHlsl, true);
+                genOk = noexcuse::generatePass64HLSL(neModel.p7_hw, cs.name.c_str(), false, cs.is1080p, hwHlsl, true) && prepWaveHlsl(hwHlsl);
                 if (genOk) queueCompile(i, hwSharedFlags, fullTag + ":HW", hwCso, "-T cs_6_6 -E " + cs.name + " -O3 \"" + hwHlsl + "\" -Fo \"" + hwCso + "\"");
             }
         } else if (cs.name == "fsr4_model_v07_fp8_no_scale_pass8") {
-            genOk = noexcuse::generatePass64HLSL(neModel.p8, cs.name.c_str(), true, cs.is1080p, genHlsl, false);
+            genOk = noexcuse::generatePass64HLSL(neModel.p8, cs.name.c_str(), true, cs.is1080p, genHlsl, false) && prepWaveHlsl(genHlsl);
             if (genOk) queueCompile(i, flags, fullTag, optCso, "-T cs_6_6 -E " + cs.name + " -O3 \"" + genHlsl + "\" -Fo \"" + optCso + "\"");
             if (genOk && turboMode) {
-                genOk = noexcuse::generatePass64HLSL(neModel.p8_hw, cs.name.c_str(), true, cs.is1080p, hwHlsl, true);
+                genOk = noexcuse::generatePass64HLSL(neModel.p8_hw, cs.name.c_str(), true, cs.is1080p, hwHlsl, true) && prepWaveHlsl(hwHlsl);
                 if (genOk) queueCompile(i, hwSharedFlags, fullTag + ":HW", hwCso, "-T cs_6_6 -E " + cs.name + " -O3 \"" + hwHlsl + "\" -Fo \"" + hwCso + "\"");
             }
         } else if (cs.name == "fsr4_model_v07_fp8_no_scale_pass9") {
-            genOk = noexcuse::generatePass9HLSL(neModel.p9, neModel.p9_up, cs.is1080p, genHlsl, false);
+            genOk = noexcuse::generatePass9HLSL(neModel.p9, neModel.p9_up, cs.is1080p, genHlsl, false) && prepWaveHlsl(genHlsl);
             if (genOk) queueCompile(i, flags, fullTag, optCso, "-T cs_6_6 -E " + cs.name + " -O3 \"" + genHlsl + "\" -Fo \"" + optCso + "\"");
             if (genOk && turboMode) {
-                genOk = noexcuse::generatePass9HLSL(neModel.p9_hw, neModel.p9_up, cs.is1080p, hwHlsl, true);
+                genOk = noexcuse::generatePass9HLSL(neModel.p9_hw, neModel.p9_up, cs.is1080p, hwHlsl, true) && prepWaveHlsl(hwHlsl);
                 if (genOk) queueCompile(i, hwSharedFlags, fullTag + ":HW", hwCso, "-T cs_6_6 -E " + cs.name + " -O3 \"" + hwHlsl + "\" -Fo \"" + hwCso + "\"");
             }
         } else if (cs.name == "fsr4_model_v07_fp8_no_scale_pass11") {
@@ -794,10 +873,10 @@ int main(int argc, char** argv) {
                 runProcess(dxcPath, "-dumpbin \"" + stockCso + "\"", stockLl)) {
                 noexcuse::parseStockLayout(stockLl, pl11);
             }
-            genOk = noexcuse::generatePass11HLSL(neModel.p11, neModel.p11_up, cs.is1080p, genHlsl, pl11.is2d8x4, false);
+            genOk = noexcuse::generatePass11HLSL(neModel.p11, neModel.p11_up, cs.is1080p, genHlsl, pl11.is2d8x4, false) && prepWaveHlsl(genHlsl);
             if (genOk) queueCompile(i, flags, fullTag, optCso, "-T cs_6_6 -E " + cs.name + " -O3 \"" + genHlsl + "\" -Fo \"" + optCso + "\"");
             if (genOk && turboMode) {
-                genOk = noexcuse::generatePass11HLSL(neModel.p11_hw, neModel.p11_up, cs.is1080p, hwHlsl, pl11.is2d8x4, true);
+                genOk = noexcuse::generatePass11HLSL(neModel.p11_hw, neModel.p11_up, cs.is1080p, hwHlsl, pl11.is2d8x4, true) && prepWaveHlsl(hwHlsl);
                 if (genOk) queueCompile(i, hwSharedFlags, fullTag + ":HW", hwCso, "-T cs_6_6 -E " + cs.name + " -O3 \"" + hwHlsl + "\" -Fo \"" + hwCso + "\"");
             }
         } else {
@@ -808,11 +887,11 @@ int main(int argc, char** argv) {
                 runProcess(dxcPath, "-dumpbin \"" + stockCso + "\"", stockLl) &&
                 noexcuse::parseStockLayout(stockLl, pl)) {
                 if (cs.name == "fsr4_model_v07_fp8_no_scale_postpass") {
-                    genOk = noexcuse::generatePostpassFP16HLSL(neModel, pl, genHlsl, 0u, false, false);
+                    genOk = noexcuse::generatePostpassFP16HLSL(neModel, pl, genHlsl, 0u, false, false) && prepWaveHlsl(genHlsl);
                     if (genOk) queueCompile(i, flags, fullTag, optCso, "-T cs_6_6 -E " + cs.name + " -enable-16bit-types -O3 \"" + genHlsl + "\" -Fo \"" + optCso + "\"");
                     if (genOk && turboMode) {
-                        genOk = noexcuse::generatePostpassHwFP16HLSL(neModel, pl, hwHlsl, 0u, true) &&
-                                noexcuse::generatePostpassQtrFP16HLSL(neModel, pl, qtrHlsl, 0u, true);
+                        genOk = noexcuse::generatePostpassHwFP16HLSL(neModel, pl, hwHlsl, 0u, true) && prepWaveHlsl(hwHlsl) &&
+                                noexcuse::generatePostpassQtrFP16HLSL(neModel, pl, qtrHlsl, 0u, true) && prepWaveHlsl(qtrHlsl);
                         if (genOk) {
                             queueCompile(i, flags | fsr4opt::FLAG_TURBO_ODD_VARIANT, fullTag + ":HW", hwCso,
                                 "-T cs_6_6 -E " + cs.name + " -enable-16bit-types -O3 \"" + hwHlsl + "\" -Fo \"" + hwCso + "\"");
@@ -827,10 +906,10 @@ int main(int argc, char** argv) {
                                      : (cs.name == "fsr4_model_v07_fp8_no_scale_pass2") ? neModel.p2 : neModel.p12;
                     const auto& qbHw = (cs.name == "fsr4_model_v07_fp8_no_scale_pass1") ? neModel.p1_hw
                                      : (cs.name == "fsr4_model_v07_fp8_no_scale_pass2") ? neModel.p2_hw : neModel.p12_hw;
-                    genOk = noexcuse::generatePass16HLSL(qb, pl, genHlsl, false);
+                    genOk = noexcuse::generatePass16HLSL(qb, pl, genHlsl, false) && prepWaveHlsl(genHlsl);
                     if (genOk) queueCompile(i, flags, fullTag, optCso, "-T cs_6_6 -E " + cs.name + " -O3 \"" + genHlsl + "\" -Fo \"" + optCso + "\"");
                     if (genOk && turboMode) {
-                        genOk = noexcuse::generatePass16HLSL(qbHw, pl, hwHlsl, true);
+                        genOk = noexcuse::generatePass16HLSL(qbHw, pl, hwHlsl, true) && prepWaveHlsl(hwHlsl);
                         if (genOk) queueCompile(i, hwSharedFlags, fullTag + ":HW", hwCso, "-T cs_6_6 -E " + cs.name + " -O3 \"" + hwHlsl + "\" -Fo \"" + hwCso + "\"");
                     }
                 } else if (cs.name == "fsr4_model_v07_fp8_no_scale_pass4" ||
@@ -840,10 +919,10 @@ int main(int argc, char** argv) {
                                      : (cs.name == "fsr4_model_v07_fp8_no_scale_pass5") ? neModel.p5 : neModel.p10;
                     const auto& qbHw = (cs.name == "fsr4_model_v07_fp8_no_scale_pass4") ? neModel.p4_hw
                                      : (cs.name == "fsr4_model_v07_fp8_no_scale_pass5") ? neModel.p5_hw : neModel.p10_hw;
-                    genOk = noexcuse::generatePass32HLSL(qb, pl, genHlsl, false);
+                    genOk = noexcuse::generatePass32HLSL(qb, pl, genHlsl, false) && prepWaveHlsl(genHlsl);
                     if (genOk) queueCompile(i, flags, fullTag, optCso, "-T cs_6_6 -E " + cs.name + " -O3 \"" + genHlsl + "\" -Fo \"" + optCso + "\"");
                     if (genOk && turboMode) {
-                        genOk = noexcuse::generatePass32HLSL(qbHw, pl, hwHlsl, true);
+                        genOk = noexcuse::generatePass32HLSL(qbHw, pl, hwHlsl, true) && prepWaveHlsl(hwHlsl);
                         if (genOk) queueCompile(i, hwSharedFlags, fullTag + ":HW", hwCso, "-T cs_6_6 -E " + cs.name + " -O3 \"" + hwHlsl + "\" -Fo \"" + hwCso + "\"");
                     }
                 }

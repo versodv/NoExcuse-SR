@@ -38,6 +38,7 @@ typedef ffxReturnCode_t (*PFN_ffxDispatch)(ffxContext*, const ffxDispatchDescHea
 typedef ffxReturnCode_t (*PFN_ffxQuery)(ffxContext*, ffxQueryDescHeader*);
 
 typedef HRESULT (STDMETHODCALLTYPE *PFN_CreateComputePSO)(ID3D12Device*, const D3D12_COMPUTE_PIPELINE_STATE_DESC*, REFIID, void**);
+typedef HRESULT (STDMETHODCALLTYPE *PFN_CheckFeatureSupport)(ID3D12Device*, D3D12_FEATURE, void*, UINT);
 typedef HRESULT (STDMETHODCALLTYPE *PFN_CreateRootSig)(ID3D12Device*, UINT, const void*, SIZE_T, REFIID, void**);
 typedef HRESULT (STDMETHODCALLTYPE *PFN_CreatePSO2)(ID3D12Device2*, const D3D12_PIPELINE_STATE_STREAM_DESC*, REFIID, void**);
 typedef void    (STDMETHODCALLTYPE *PFN_ClDispatch)(ID3D12GraphicsCommandList*, UINT, UINT, UINT);
@@ -142,9 +143,10 @@ struct CachedShader {
 };
 
 struct DeviceHookEntry {
-    PFN_CreateComputePSO origCPO     = nullptr;
-    PFN_CreateRootSig    origRootSig = nullptr;
-    PFN_CreatePSO2       origPO2     = nullptr;
+    PFN_CreateComputePSO    origCPO                 = nullptr;
+    PFN_CheckFeatureSupport origCheckFeatureSupport = nullptr;
+    PFN_CreateRootSig       origRootSig             = nullptr;
+    PFN_CreatePSO2          origPO2                 = nullptr;
 };
 
 static HMODULE g_hSelf = nullptr;
@@ -170,7 +172,9 @@ static bool g_initialized = false;
 static bool g_needsAmdExt = false;
 static bool g_hasTurboOdd = false;
 static bool g_hasLite = false;
+static bool g_cacheIsWaveAuto = false;
 static std::atomic<bool>     g_isRdna4Native{false};
+static std::atomic<bool>     g_isIntelArcCapable{false};
 static std::atomic<bool>     g_rdna4Checked{false};
 static std::atomic<int>      g_srMode{0}; // 0 = FSR4+ (Exact Hybrid), 1 = FSR4- (HW-12P), 2 = FSR4- Lite (QTR-12P)
 static std::atomic<int>      g_srSharpness{-1}; // -1 = Auto (game default), 0 = Force Off, 1..100 = Force RCAS (%)
@@ -183,10 +187,11 @@ static std::unordered_map<ShaderKey, CachedShader, ShaderKeyHash> g_shaderCache;
 static std::mutex g_hookMtx;
 static std::unordered_map<void**, DeviceHookEntry> g_vtableHooks;
 // Lock-free fast path for the primary D3D12 device (99.9999% of game calls bypass g_hookMtx completely!)
-static std::atomic<void**>               g_fastVt{nullptr};
-static std::atomic<PFN_CreateComputePSO> g_fastOrigCPO{nullptr};
-static std::atomic<PFN_CreateRootSig>    g_fastOrigRootSig{nullptr};
-static std::atomic<PFN_CreatePSO2>       g_fastOrigPO2{nullptr};
+static std::atomic<void**>                  g_fastVt{nullptr};
+static std::atomic<PFN_CreateComputePSO>    g_fastOrigCPO{nullptr};
+static std::atomic<PFN_CheckFeatureSupport> g_fastOrigCheckFeatureSupport{nullptr};
+static std::atomic<PFN_CreateRootSig>       g_fastOrigRootSig{nullptr};
+static std::atomic<PFN_CreatePSO2>          g_fastOrigPO2{nullptr};
 
 // Lock-free dynamic-vtable-safe CommandList hook state (handles amdxc64 per-CL vtables, Reset reuse & NoExcuse-FG chaining!)
 static std::mutex g_clHookMtx;
@@ -562,11 +567,13 @@ static bool parseCacheMemory(const uint8_t* data, size_t len, const char* source
     g_needsAmdExt = false;
     g_hasTurboOdd = false;
     g_hasLite = false;
+    g_cacheIsWaveAuto = false;
     for (uint32_t i = 0; i < fh.entryCount; ++i) {
         const auto& e = entries[i];
         if (e.optSize == 0 || e.optSize > 16u * 1024u * 1024u) continue;
         if (static_cast<size_t>(e.optOffset) + static_cast<size_t>(e.optSize) > len) continue;
         if (e.flags & fsr4opt::FLAG_NEEDS_AMD_EXT_UAV) g_needsAmdExt = true;
+        if (e.flags & fsr4opt::FLAG_WAVE_AUTO) g_cacheIsWaveAuto = true;
         uint32_t variant = 0u;
         if (e.flags & fsr4opt::FLAG_LITE_VARIANT) { variant = 2u; g_hasLite = true; g_hasTurboOdd = true; }
         else if (e.flags & fsr4opt::FLAG_TURBO_ODD_VARIANT) { variant = 1u; g_hasTurboOdd = true; }
@@ -579,7 +586,8 @@ static bool parseCacheMemory(const uint8_t* data, size_t len, const char* source
         ++loaded;
     }
     logMsg("[FSR4-OPT] Loaded %zu optimized shaders from %s (backend=%s, modes=%s).\n",
-        loaded, sourceLabel, g_needsAmdExt ? "RDNA3(WMMA+DP4A)" : "Unified-DP4A+FP16(RDNA2/3)",
+        loaded, sourceLabel,
+        g_needsAmdExt ? "RDNA3(WMMA+DP4A)" : (g_cacheIsWaveAuto ? "Unified-DP4A+FP16(WaveAuto/Intel)" : "Unified-DP4A+FP16(RDNA2/3)"),
         g_hasLite ? "FSR4+/FSR4-(HW12P)/FSR4-Lite(QTR12P)" : (g_hasTurboOdd ? "FSR4+/FSR4-(HW12P)" : "FSR4+"));
     return loaded > 0;
 }
@@ -775,7 +783,10 @@ static bool ensureInit() {
     }
 
     noexcuse_apu::installCoreApuCompat(g_hOrig, [](uint16_t devId, uint32_t origFam, uint32_t origRev, uint32_t targetFam, uint32_t targetRev) {
-        if (origFam >= 0x98u) {
+        if (devId == 0x8086u) {
+            logMsg("[FSR4-OPT] [INTEL-COMPAT] Intel Arc -> synthesized Navi 21 (0x%X/0x%X) for fsr412_core.dll 14-pass INT8\n",
+                (unsigned)targetFam, (unsigned)targetRev);
+        } else if (origFam >= 0x98u) {
             logMsg("[FSR4-OPT] [SPOOF-GUARD] Blocked spoofed family=0x%X (DeviceId=0x%04X, rev=0x%X) -> restored 0x%X/0x%X\n",
                 (unsigned)origFam, (unsigned)devId, (unsigned)origRev, (unsigned)targetFam, (unsigned)targetRev);
         } else {
@@ -1278,6 +1289,30 @@ static HRESULT STDMETHODCALLTYPE hkCreatePSO2(
     return orig(d, desc, riid, pp);
 }
 
+static HRESULT STDMETHODCALLTYPE hkCheckFeatureSupport(
+    ID3D12Device* d, D3D12_FEATURE feature, void* pFeatureSupportData, UINT featureSupportDataSize) {
+    void** vt = *reinterpret_cast<void***>(d);
+    PFN_CheckFeatureSupport orig = nullptr;
+    if (vt == g_fastVt.load(std::memory_order_acquire)) {
+        orig = g_fastOrigCheckFeatureSupport.load(std::memory_order_relaxed);
+    } else {
+        std::lock_guard<std::mutex> lk(g_hookMtx);
+        auto it = g_vtableHooks.find(vt);
+        if (it != g_vtableHooks.end()) orig = it->second.origCheckFeatureSupport;
+    }
+    if (!orig) return E_FAIL;
+    HRESULT hr = orig(d, feature, pFeatureSupportData, featureSupportDataSize);
+    if (t_inFfxCall > 0 && g_isIntelArcCapable.load(std::memory_order_acquire) &&
+        SUCCEEDED(hr) && feature == D3D12_FEATURE_D3D12_OPTIONS1 &&
+        pFeatureSupportData && featureSupportDataSize >= sizeof(D3D12_FEATURE_DATA_D3D12_OPTIONS1)) {
+        auto* o1 = reinterpret_cast<D3D12_FEATURE_DATA_D3D12_OPTIONS1*>(pFeatureSupportData);
+        if (o1->WaveLaneCountMax < 64u) {
+            o1->WaveLaneCountMax = 64u;
+        }
+    }
+    return hr;
+}
+
 static bool isRdna4PciDevice(uint32_t vendorId, uint32_t deviceId) {
     if (vendorId != 0x1002u) return false;
     // Navi 44 / Navi 48 (RDNA 4 RX 9000 series: RX 9060 / 9070 / 9070 XT)
@@ -1294,6 +1329,7 @@ static bool detectRdna4Device(ID3D12Device* dev) {
     if (!hDxgi) hDxgi = LoadLibraryA("dxgi.dll");
     auto pCreateFac = hDxgi ? reinterpret_cast<PFN_CreateDXGIFactory1>(GetProcAddress(hDxgi, "CreateDXGIFactory1")) : nullptr;
     bool isR4 = false;
+    bool isIntelArc = false;
     if (pCreateFac) {
         IDXGIFactory4* fac = nullptr;
         if (SUCCEEDED(pCreateFac(__uuidof(IDXGIFactory4), reinterpret_cast<void**>(&fac))) && fac) {
@@ -1302,11 +1338,31 @@ static bool detectRdna4Device(ID3D12Device* dev) {
             if (SUCCEEDED(fac->EnumAdapterByLuid(luid, __uuidof(IDXGIAdapter1), reinterpret_cast<void**>(&adp))) && adp) {
                 DXGI_ADAPTER_DESC1 ad{};
                 if (SUCCEEDED(adp->GetDesc1(&ad))) {
+                    std::string gpuName = wideToUtf8(ad.Description);
                     isR4 = isRdna4PciDevice(ad.VendorId, ad.DeviceId);
                     if (isR4) {
-                        std::string gpuName = wideToUtf8(ad.Description);
                         logMsg("[FSR4-OPT] RDNA 4 GPU detected (0x%04X:0x%04X, %s) -> Native FP8 passthrough mode (zero shader patching; Monolithic FSR 4.1.2 upgrade & RCAS active).\n",
                             ad.VendorId, ad.DeviceId, gpuName.c_str());
+                    } else if (ad.VendorId == 0x8086u) {
+                        D3D12_FEATURE_DATA_SHADER_MODEL smData{ static_cast<D3D_SHADER_MODEL>(0x66) };
+                        bool hasSm66 = SUCCEEDED(dev->CheckFeatureSupport(D3D12_FEATURE_SHADER_MODEL, &smData, sizeof(smData))) &&
+                                       smData.HighestShaderModel >= static_cast<D3D_SHADER_MODEL>(0x66);
+                        D3D12_FEATURE_DATA_D3D12_OPTIONS1 opt1{};
+                        bool hasOpt1 = SUCCEEDED(dev->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS1, &opt1, sizeof(opt1)));
+                        D3D12_FEATURE_DATA_D3D12_OPTIONS4 opt4{};
+                        bool hasOpt4 = SUCCEEDED(dev->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS4, &opt4, sizeof(opt4)));
+                        if (hasSm66 && hasOpt1 && opt1.WaveOps && hasOpt4 && opt4.Native16BitShaderOpsSupported) {
+                            isIntelArc = true;
+                            noexcuse_apu::setIntelCompat(true);
+                            logMsg("[FSR4-OPT] Intel Arc / Xe SM6.6+DP4A GPU detected (0x%04X:0x%04X, %s, WaveMax=%u) -> enabling isolated fsr412_core.dll Navi21 shim.\n",
+                                ad.VendorId, ad.DeviceId, gpuName.c_str(), (unsigned)opt1.WaveLaneCountMax);
+                            if (!g_shaderCache.empty() && !g_cacheIsWaveAuto) {
+                                logMsg("[FSR4-OPT] WARNING: Loaded shader cache was compiled with explicit WaveSize(64) (AMD). Re-run fsr412_transpiler.exe on Intel Arc (or with --intel) to generate Auto SIMD16/32 shaders!\n");
+                            }
+                        } else {
+                            logMsg("[FSR4-OPT] Intel GPU (0x%04X:0x%04X, %s) lacks SM6.6/WaveOps/Native16Bit -> leaving fsr412_core.dll untouched (stock fallback).\n",
+                                ad.VendorId, ad.DeviceId, gpuName.c_str());
+                        }
                     }
                 }
                 adp->Release();
@@ -1315,6 +1371,7 @@ static bool detectRdna4Device(ID3D12Device* dev) {
         }
     }
     g_isRdna4Native.store(isR4, std::memory_order_release);
+    g_isIntelArcCapable.store(isIntelArc, std::memory_order_release);
     g_rdna4Checked.store(true, std::memory_order_release);
     return isR4;
 }
@@ -1336,20 +1393,25 @@ static void hookDevice(ID3D12Device* dev) {
     if (!VirtualProtect(vt, patchSlots * sizeof(void*), PAGE_READWRITE, &oldP)) return;
 
     DeviceHookEntry entry{};
-    entry.origCPO     = reinterpret_cast<PFN_CreateComputePSO>(vt[11]);
-    entry.origRootSig = reinterpret_cast<PFN_CreateRootSig>(vt[16]);
+    entry.origCPO                 = reinterpret_cast<PFN_CreateComputePSO>(vt[11]);
+    entry.origCheckFeatureSupport = reinterpret_cast<PFN_CheckFeatureSupport>(vt[13]);
+    entry.origRootSig             = reinterpret_cast<PFN_CreateRootSig>(vt[16]);
     if (hasDev2 && vt2 == vt) {
         entry.origPO2 = reinterpret_cast<PFN_CreatePSO2>(vt[47]);
     }
     g_vtableHooks[vt] = entry;
     if (g_fastVt.load(std::memory_order_relaxed) == nullptr) {
         g_fastOrigCPO.store(entry.origCPO, std::memory_order_relaxed);
+        g_fastOrigCheckFeatureSupport.store(entry.origCheckFeatureSupport, std::memory_order_relaxed);
         g_fastOrigRootSig.store(entry.origRootSig, std::memory_order_relaxed);
         g_fastOrigPO2.store(entry.origPO2, std::memory_order_relaxed);
         g_fastVt.store(vt, std::memory_order_release);
     }
 
     InterlockedExchangePointer(&vt[11], reinterpret_cast<void*>(hkCreateComputePSO));
+    if (g_isIntelArcCapable.load(std::memory_order_acquire)) {
+        InterlockedExchangePointer(&vt[13], reinterpret_cast<void*>(hkCheckFeatureSupport));
+    }
     if (g_needsAmdExt) {
         InterlockedExchangePointer(&vt[16], reinterpret_cast<void*>(hkCreateRootSig));
     }
