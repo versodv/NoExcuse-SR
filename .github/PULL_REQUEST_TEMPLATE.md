@@ -15,3 +15,4 @@
 - [ ] No proprietary AMD binaries, `.dll`, `.exe`, or shader cache files are staged
 - [ ] No personal file paths or usernames exist in code, comments, or test fixtures
 - [ ] Builds cleanly and passes `objdump -p` zero-MinGW-DLL audit
+- [ ] I agree to the Contribution License in [`CONTRIBUTING.md`](https://github.com/versodv/NoExcuse-SR/blob/main/CONTRIBUTING.md)
